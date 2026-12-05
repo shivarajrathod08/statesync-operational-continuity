@@ -111,6 +111,8 @@ interface WorkspaceStore {
 }
 
 let activeWs: WebSocket | null = null;
+let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let isFlushing = false;
 let onRemoteYjsHandler: ((updates: string[]) => void) | null = null;
 
 export function registerRemoteYjsCallback(
@@ -268,6 +270,10 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
     });
 
     if (nextOffline) {
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
       if (activeWs) {
         activeWs.close();
         activeWs = null;
@@ -296,11 +302,12 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
 
   flushPendingOperations: async () => {
     const { isOffline, caseId, deviceId, actor, localRevision, pendingOps, appendTelemetry } = get();
-    if (isOffline) return;
+    if (isOffline || isFlushing) return;
 
     const opsToFlush = pendingOps.length > 0 ? pendingOps : await getPendingOps(deviceId, caseId);
     if (opsToFlush.length === 0) return;
 
+    isFlushing = true;
     set({ syncing: true });
     try {
       const res = await syncWorkspace(caseId, {
@@ -353,6 +360,8 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => ({
         err instanceof Error ? err.message : 'Sync flush deferred',
         'amber'
       );
+    } finally {
+      isFlushing = false;
     }
   },
 
@@ -791,13 +800,31 @@ function connectWebSocket(
     activeWs = ws;
 
     ws.onopen = () => {
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
       set({ wsStatus: 'CONNECTED' });
       get().appendTelemetry('WS_CONNECTED', `Subscribed to ${caseId}`, 'emerald');
+    };
+
+    ws.onerror = () => {
+      if (!get().isOffline) {
+        get().appendTelemetry('WS_ERROR', 'WebSocket transport error; will retry', 'amber');
+      }
     };
 
     ws.onclose = () => {
       if (!get().isOffline) {
         set({ wsStatus: 'DISCONNECTED' });
+        if (!wsReconnectTimer) {
+          wsReconnectTimer = setTimeout(() => {
+            wsReconnectTimer = null;
+            if (!get().isOffline && get().caseId === caseId && get().deviceId === deviceId) {
+              connectWebSocket(caseId, deviceId, get, set);
+            }
+          }, 3000);
+        }
       }
     };
 

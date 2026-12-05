@@ -23,6 +23,7 @@ public class WorkspaceSyncService {
     private final WorkspaceWebSocketHandler wsHandler;
     private final ObjectMapper objectMapper;
     private final Map<String, Object> caseLocks = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> processedOpIdsByCase = new ConcurrentHashMap<>();
 
     public WorkspaceSyncService(WorkspaceRepository workspaceRepository,
                                 CaseCatalogService caseCatalogService,
@@ -137,9 +138,15 @@ public class WorkspaceSyncService {
             List<String> newYjsUpdates = new ArrayList<>();
 
             List<SyncOperation> ops = request.operations() == null ? List.of() : request.operations();
+            Set<String> seenOps = processedOpIdsByCase.computeIfAbsent(caseId, k -> ConcurrentHashMap.newKeySet());
             for (SyncOperation op : ops) {
                 String opType = op.type() == null ? "" : op.type();
                 String ts = nonBlank(op.timestamp(), Instant.now().toString());
+
+                if (op.opId() != null && !op.opId().isBlank() && !seenOps.add(op.opId())) {
+                    outcomes.add(new SyncOpOutcome(op.opId(), opType, "IGNORED", "Duplicate operation already processed"));
+                    continue;
+                }
 
                 if ("YJS_UPDATE".equals(opType) && op.yjsUpdateBase64() != null && !op.yjsUpdateBase64().isBlank()) {
                     if (!mutable.yjsUpdatesBase64.contains(op.yjsUpdateBase64())) {
@@ -178,6 +185,27 @@ public class WorkspaceSyncService {
                         outcomes.add(new SyncOpOutcome(op.opId(), opType, "QUARANTINED", "Approval permission revoked"));
                         continue;
                     }
+                    mutable.serverRevision++;
+                    mutable.caseStatus = "Escalated";
+                    mutable.escalationDraft = new EscalationDraft(
+                            mutable.escalationDraft.reason(),
+                            mutable.escalationDraft.severity(),
+                            mutable.escalationDraft.summary(),
+                            mutable.escalationDraft.recommendedAction(),
+                            mutable.escalationDraft.complianceReference(),
+                            mutable.escalationDraft.approverRole(),
+                            "APPROVED",
+                            100,
+                            mutable.escalationDraft.supportingEvidenceIds()
+                    );
+                    mutable.quarantinedCommands.clear();
+                    caseCatalogService.updateCaseFields(caseId, "Escalated", null, "Just now");
+                    mutated = true;
+                    auditService.record(caseId, "ESCALATION_APPROVED",
+                            "Queued escalation approved & freeze order dispatched by " + actor,
+                            deviceId, actor, mutable.serverRevision, "Synced");
+                    outcomes.add(new SyncOpOutcome(op.opId(), opType, "APPLIED", "Escalation approved"));
+                    continue;
                 }
 
                 if ("UPDATE_FIELD".equals(opType) && op.field() != null) {

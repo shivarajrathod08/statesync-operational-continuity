@@ -127,4 +127,19 @@ class WorkspaceSyncServiceTests {
                 .andExpect(jsonPath("$.accepted").value(true))
                 .andExpect(jsonPath("$.status").value("APPROVED"));
     }
+
+    @Test
+    void duplicateOperationIdIsIgnoredIdempotently() {
+        WorkspaceStateDto initial = syncService.getOrCreateWorkspace("fraud-case-4821");
+        long baseRev = initial.serverRevision();
+
+        SyncOperation op = new SyncOperation("op-idem-1", "SET_WORKFLOW_STAGE", null, "DEEP_DIVE", null, null, null);
+        SyncResponse first = syncService.sync("fraud-case-4821", new SyncRequest("device-A", "Aarav Mehta", baseRev, List.of(op)));
+        assertEquals("APPLIED", first.outcomes().get(0).outcome());
+        assertEquals(baseRev + 1, first.serverRevision());
+
+        SyncResponse retry = syncService.sync("fraud-case-4821", new SyncRequest("device-A", "Aarav Mehta", baseRev, List.of(op)));
+        assertEquals("IGNORED", retry.outcomes().get(0).outcome());
+        assertEquals(first.serverRevision(), retry.serverRevision());
+    }
 }
